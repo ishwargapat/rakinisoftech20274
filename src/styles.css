@@ -1460,6 +1460,8 @@ td { height: 45px; padding: 7px 13px; border-top: 1px solid #f1f1f5; color: #646
 .assignment-submitted-banner small { color: #859b8c; font-size: 8px; }
 .assignment-submitted-banner > span:last-child { color: #55576b; font-weight: 700; }
 .assignment-question-prompt, .assignment-answer-readonly { margin: 0; color: #55576b; font-size: 10px; line-height: 1.7; white-space: pre-wrap; }
+.assignment-recognized-prompt { padding: 8px 10px; border-left: 2px solid #aaa6e9; color: #6965a7; background: #f8f7ff; }
+.assignment-ocr-status { color: #77798d; font-size: 8px; line-height: 1.5; }
 .assignment-answer-heading { padding-top: 8px; border-top: 1px solid #f0f1f5; }
 .assignment-answer-heading svg { color: #6965ca; }
 .assignment-answer-heading small { margin-left: auto; }

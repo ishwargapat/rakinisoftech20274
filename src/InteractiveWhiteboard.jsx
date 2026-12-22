@@ -137,7 +137,7 @@ export default function InteractiveWhiteboard({
     const document = { pages: nextPages, pageCount: nextCount, updatedAt };
     writeWhiteboardDocument(storageKey, document).then(() => {
       documentChangeRef.current?.(
-        { pageCount: nextCount, updatedAt },
+        { pageCount: nextCount, pageNumber: nextPage, updatedAt },
         document,
       );
       window.dispatchEvent(new CustomEvent("rakini-notebook-updated", {

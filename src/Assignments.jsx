@@ -36,7 +36,7 @@ function makeId() {
 }
 
 function createQuestion() {
-  return { id: makeId(), text: "", maxPoints: 5, promptDocument: null };
+  return { id: makeId(), text: "", recognizedText: "", recognizedPages: {}, maxPoints: 5, promptDocument: null };
 }
 
 function demoAssignment() {
@@ -96,6 +96,116 @@ function SymbolPicker({ onInsert }) {
   </div>;
 }
 
+function recognizedTextFromPages(pages) {
+  return [pages?._manual, ...Object.keys(pages || {})
+    .filter((page) => page !== "_manual")
+    .sort((left, right) => Number(left) - Number(right))
+    .map((page) => pages[page])]
+    .filter((text) => typeof text === "string" && text.trim())
+    .join("\n");
+}
+
+async function recognizeHandwriting(image, auth) {
+  let cloudError;
+  if (auth.configured && auth.session && navigator.onLine) {
+    try {
+      const result = await liveKitRequest("/assignments/ocr", auth.session, {
+        method: "POST",
+        body: { image },
+      });
+      if (result.recognizedText?.trim()) return result.recognizedText.trim();
+    } catch (error) {
+      cloudError = error;
+    }
+  }
+
+  if (typeof window.TextDetector === "function" && typeof window.createImageBitmap === "function") {
+    const response = await fetch(image);
+    const bitmap = await window.createImageBitmap(await response.blob());
+    try {
+      const detector = new window.TextDetector();
+      const blocks = await detector.detect(bitmap);
+      const text = blocks.map((block) => block.rawValue).filter(Boolean).join("\n").trim();
+      if (text) return text;
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  if (cloudError) throw cloudError;
+  throw new Error("No text was recognized. The handwritten image is saved; type or correct its transcription below.");
+}
+
+function AssignmentQuestionAuthoring({ question, index, auth, totalQuestions, onUpdateQuestion, onRemoveQuestion }) {
+  const timers = useRef(new Map());
+  const requestIds = useRef(new Map());
+  const recognizedPages = useRef(question.recognizedPages || (question.recognizedText ? { _manual: question.recognizedText } : {}));
+  const [ocrStatus, setOcrStatus] = useState("");
+
+  useEffect(() => {
+    recognizedPages.current = question.recognizedPages || (question.recognizedText ? { _manual: question.recognizedText } : {});
+  }, [question.recognizedPages, question.recognizedText]);
+
+  useEffect(() => () => timers.current.forEach((timer) => window.clearTimeout(timer)), []);
+
+  function handleDocumentChange(details, document) {
+    onUpdateQuestion(question.id, { promptDocument: document });
+    const pageNumber = details.pageNumber || 1;
+    const image = document.pages?.[pageNumber];
+    if (!image) return;
+    const pageKey = String(pageNumber);
+    const requestId = (requestIds.current.get(pageKey) || 0) + 1;
+    requestIds.current.set(pageKey, requestId);
+    if (timers.current.has(pageKey)) window.clearTimeout(timers.current.get(pageKey));
+    setOcrStatus("Handwriting saved. Converting it to typed text…");
+    timers.current.set(pageKey, window.setTimeout(async () => {
+      try {
+        const text = await recognizeHandwriting(image, auth);
+        if (requestIds.current.get(pageKey) !== requestId) return;
+        const pages = { ...recognizedPages.current, [pageKey]: text };
+        const recognized = recognizedTextFromPages(pages);
+        recognizedPages.current = pages;
+        onUpdateQuestion(question.id, { recognizedPages: pages, recognizedText: recognized });
+        setOcrStatus("Handwriting converted. Review or edit the transcription below.");
+      } catch (recognitionError) {
+        if (requestIds.current.get(pageKey) !== requestId) return;
+        setOcrStatus(recognitionError.message || "Handwriting could not be converted. Type the transcription below.");
+      } finally {
+        if (requestIds.current.get(pageKey) === requestId) timers.current.delete(pageKey);
+      }
+    }, 1200));
+  }
+
+  function editRecognizedText(value) {
+    const pages = { ...recognizedPages.current, _manual: value };
+    recognizedPages.current = pages;
+    onUpdateQuestion(question.id, { recognizedPages: pages, recognizedText: recognizedTextFromPages(pages) });
+  }
+
+  return <section className="panel assignment-question-card assignment-author-question" key={question.id}>
+    <div className="assignment-question-heading"><span className="assignment-question-number">Q{index + 1}</span><span><strong>Question {index + 1}</strong><small>Add text, equations, or handwritten diagrams</small></span>{totalQuestions > 1 && <button className="text-button assignment-remove-question" type="button" onClick={() => onRemoveQuestion(question.id)}><X size={14} />Remove</button>}</div>
+    <label className="assignment-field-label">Question prompt<textarea value={question.text} onChange={(event) => onUpdateQuestion(question.id, { text: event.target.value })} placeholder="Type the question, add formulas, symbols, or instructions…" maxLength={12000} /></label>
+    <SymbolPicker onInsert={(symbol) => onUpdateQuestion(question.id, { text: `${question.text}${symbol}` })} />
+    <InteractiveWhiteboard
+      sessionId={`assignment-draft-${question.id}`}
+      title={`Question ${index + 1}`}
+      documentLabel="Handwriting, diagram, or image"
+      initialDocument={question.promptDocument}
+      onDocumentChange={handleDocumentChange}
+    />
+    <label className="assignment-field-label">Handwriting transcription<textarea value={question.recognizedText || ""} onChange={(event) => editRecognizedText(event.target.value)} placeholder="Recognized text appears here; review and correct it before publishing…" maxLength={12000} /></label>
+    <small className="assignment-ocr-status" role="status">{ocrStatus || "Finish a handwriting stroke to start automatic recognition. Review the transcription before publishing."}</small>
+    <label className="assignment-points-field">Points<input type="number" min="0" max="10000" step="0.5" value={question.maxPoints} onChange={(event) => onUpdateQuestion(question.id, { maxPoints: Number(event.target.value) })} /></label>
+  </section>;
+}
+
+function AssignmentQuestionPrompt({ question }) {
+  return <>
+    {question.text && <p className="assignment-question-prompt">{question.text}</p>}
+    {question.recognizedText && <p className="assignment-question-prompt assignment-recognized-prompt">{question.recognizedText}</p>}
+  </>;
+}
+
 function formatDueDate(value) {
   if (!value) return "No due date";
   const date = new Date(value);
@@ -153,6 +263,7 @@ function AssignmentPdfButton({ assignment, submission, grades, teacherFeedback }
       assignment.questions.forEach((question, index) => {
         addText(`Question ${index + 1} · ${question.maxPoints} marks`, 13, true);
         addText(question.text);
+        if (question.recognizedText) addText(`Handwriting transcription: ${question.recognizedText}`);
         addDocument(question.promptDocument);
         const answer = submission?.answers?.[question.id];
         if (answer) {
@@ -265,7 +376,7 @@ function StudentAssignmentWorkspace({ assignment, submission, onSaveAnswer, onSu
       const grade = submission?.grades?.[question.id];
       return <section className="panel assignment-question-card" key={question.id}>
         <div className="assignment-question-heading"><span className="assignment-question-number">Q{index + 1}</span><span><strong>Question {index + 1}</strong><small>{question.maxPoints} marks</small></span></div>
-        <p className="assignment-question-prompt">{question.text}</p>
+        <AssignmentQuestionPrompt question={question} />
         {question.promptDocument && <InteractiveWhiteboard sessionId={`assignment-${assignment.id}-prompt-${question.id}`} title={`Question ${index + 1}`} documentLabel="Question diagram" initialDocument={question.promptDocument} readOnly />}
         <div className="assignment-answer-heading"><BookOpen size={15} /><strong>Your answer</strong><small>Saved separately for this question</small></div>
         <SymbolPicker onInsert={(symbol) => updateAnswer(question.id, { text: `${answer.text || ""}${symbol}` })} />
@@ -349,7 +460,7 @@ function AssignmentReview({ assignment, submission, onSaveGrade, onBack }) {
       const grade = grades[question.id];
       return <section className="panel assignment-question-card" key={question.id}>
         <div className="assignment-question-heading"><span className="assignment-question-number">Q{index + 1}</span><span><strong>Question {index + 1}</strong><small>{question.maxPoints} marks</small></span></div>
-        <p className="assignment-question-prompt">{question.text}</p>
+        <AssignmentQuestionPrompt question={question} />
         {question.promptDocument && <InteractiveWhiteboard sessionId={`assignment-${assignment.id}-review-prompt-${question.id}`} title={`Question ${index + 1}`} documentLabel="Question diagram" initialDocument={question.promptDocument} readOnly />}
         <div className="assignment-answer-heading"><BookOpen size={15} /><strong>Student answer</strong></div>
         {answer.text && <p className="assignment-answer-readonly">{answer.text}</p>}
@@ -674,6 +785,7 @@ export default function Assignments({ role, auth }) {
   if (view === "create") {
     return <AssignmentCreatePage
       classes={classes}
+      auth={auth}
       questions={draftQuestions}
       onUpdateQuestion={updateDraftQuestion}
       onAddQuestion={() => setDraftQuestions((current) => [...current, createQuestion()])}
@@ -733,9 +845,9 @@ export default function Assignments({ role, auth }) {
   </div>;
 }
 
-function AssignmentCreatePage({ classes, questions, onUpdateQuestion, onAddQuestion, onRemoveQuestion, onSubmit, onBack, busy, error }) {
+function AssignmentCreatePage({ classes, auth, questions, onUpdateQuestion, onAddQuestion, onRemoveQuestion, onSubmit, onBack, busy, error }) {
   return <div className="assignment-create-page">
-    <div className="page-heading assignment-page-heading"><div><span className="eyebrow">TEACHER WORKSPACE · NEW ASSIGNMENT</span><h1>Create assignment</h1><p>Questions support typed prompts, mathematical symbols, diagrams, and handwriting.</p></div><button className="secondary-button" onClick={onBack}><ArrowLeft size={14} />Assignments</button></div>
+    <div className="page-heading assignment-page-heading"><div><span className="eyebrow">TEACHER WORKSPACE · NEW ASSIGNMENT</span><h1>Create assignment</h1><p>Questions support typing, mathematical symbols, diagrams, and handwriting with editable OCR transcription.</p></div><button className="secondary-button" onClick={onBack}><ArrowLeft size={14} />Assignments</button></div>
     {error && <p className="assignment-error" role="alert"><CircleAlert size={15} />{error}</p>}
     <form className="assignment-create-form" onSubmit={onSubmit}>
       <section className="panel assignment-meta-form">
@@ -744,19 +856,15 @@ function AssignmentCreatePage({ classes, questions, onUpdateQuestion, onAddQuest
         <div className="assignment-form-row"><label>Due date<input name="dueAt" type="datetime-local" /></label><label>Maximum questions<small>Up to 30 questions · points are set per question</small></label></div>
         <label>Instructions<textarea name="instructions" placeholder="Tell students how to show their work or submit…" maxLength={5000} /></label>
       </section>
-      {questions.map((question, index) => <section className="panel assignment-question-card assignment-author-question" key={question.id}>
-        <div className="assignment-question-heading"><span className="assignment-question-number">Q{index + 1}</span><span><strong>Question {index + 1}</strong><small>Add text, equations, or handwritten diagrams</small></span>{questions.length > 1 && <button className="text-button assignment-remove-question" type="button" onClick={() => onRemoveQuestion(question.id)}><X size={14} />Remove</button>}</div>
-        <label className="assignment-field-label">Question prompt<textarea value={question.text} onChange={(event) => onUpdateQuestion(question.id, { text: event.target.value })} placeholder="Type the question, add formulas, symbols, or instructions…" maxLength={12000} /></label>
-        <SymbolPicker onInsert={(symbol) => onUpdateQuestion(question.id, { text: `${question.text}${symbol}` })} />
-        <InteractiveWhiteboard
-          sessionId={`assignment-draft-${question.id}`}
-          title={`Question ${index + 1}`}
-          documentLabel="Handwriting, diagram, or image"
-          initialDocument={question.promptDocument}
-          onDocumentChange={(_details, document) => onUpdateQuestion(question.id, { promptDocument: document })}
-        />
-        <label className="assignment-points-field">Points<input type="number" min="0" max="10000" step="0.5" value={question.maxPoints} onChange={(event) => onUpdateQuestion(question.id, { maxPoints: Number(event.target.value) })} /></label>
-      </section>)}
+      {questions.map((question, index) => <AssignmentQuestionAuthoring
+        key={question.id}
+        question={question}
+        index={index}
+        auth={auth}
+        totalQuestions={questions.length}
+        onUpdateQuestion={onUpdateQuestion}
+        onRemoveQuestion={onRemoveQuestion}
+      />)}
       <button className="secondary-button assignment-add-question" type="button" disabled={questions.length >= 30} onClick={onAddQuestion}><Plus size={14} />Add question</button>
       <div className="assignment-submit-row"><span>Save as a draft or publish to the selected class immediately.</span><div><button className="secondary-button" name="intent" value="draft" disabled={busy}>Save draft</button><button className="primary-button" name="intent" value="publish" disabled={busy}><Send size={14} />Publish assignment</button></div></div>
     </form>
@@ -775,6 +883,7 @@ function TeacherAssignmentDetail({ assignment, submissions, busy, onBack, onPubl
     {assignment.status === "draft" && <div className="assignment-publish-callout"><span><strong>This assignment is a draft.</strong><small>Students cannot see it until it is published.</small></span><button className="primary-button" disabled={busy} onClick={onPublish}><Send size={14} />Publish to students</button></div>}
     {assignment.questions.map((question, index) => <section className="panel assignment-question-preview" key={question.id}>
       <span className="assignment-question-number">Q{index + 1}</span><span><strong>{question.text || "Handwritten question"}</strong><small>{question.maxPoints} marks</small></span>
+      {question.recognizedText && <p className="assignment-recognized-prompt">{question.recognizedText}</p>}
       {question.promptDocument && <InteractiveWhiteboard sessionId={`assignment-${assignment.id}-teacher-preview-${question.id}`} title={`Question ${index + 1}`} documentLabel="Question diagram" initialDocument={question.promptDocument} readOnly />}
     </section>)}
     <section className="panel assignment-submissions-panel">

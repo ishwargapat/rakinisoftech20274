@@ -3,7 +3,7 @@ import cors from "cors";
 import express from "express";
 import { createClient } from "@supabase/supabase-js";
 import { AccessToken, RoomServiceClient, TrackSource } from "livekit-server-sdk";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, createSign, randomUUID } from "node:crypto";
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
@@ -290,11 +290,157 @@ function normalizeQuestions(questions) {
     normalized.push({
       id: question.id,
       text: question.text.trim(),
+      recognizedText: typeof question.recognizedText === "string" ? question.recognizedText.slice(0, 12000) : "",
       maxPoints,
       promptDocument: question.promptDocument || null,
     });
   }
   return normalized;
+}
+
+let googleOcrToken;
+let googleOcrTokenExpiresAt = 0;
+const assignmentOcrRequests = new Map();
+
+  function allowAssignmentOcrRequest(userId) {
+    const now = Date.now();
+    const recent = (assignmentOcrRequests.get(userId) || []).filter((time) => now - time < 60_000);
+    if (recent.length >= 30) {
+      assignmentOcrRequests.set(userId, recent);
+      return false;
+    }
+    recent.push(now);
+    assignmentOcrRequests.set(userId, recent);
+    return true;
+  }
+
+  function ocrTextFromGoogleResponse(result) {
+    const text = result?.responses?.[0]?.fullTextAnnotation?.text
+      || result?.responses?.[0]?.textAnnotations?.[0]?.description
+      || "";
+    return typeof text === "string" ? text.trim() : "";
+  }
+
+  async function googleOcrText(image) {
+    let credentials;
+    try {
+      credentials = JSON.parse(process.env.ASSIGNMENT_OCR_GOOGLE_SERVICE_ACCOUNT_JSON || "");
+    } catch {
+      throw new Error("Google OCR credentials are not valid JSON.");
+    }
+    if (!credentials.client_email || !credentials.private_key) {
+      throw new Error("Google OCR service-account credentials are incomplete.");
+    }
+
+    if (!googleOcrToken || googleOcrTokenExpiresAt < Date.now() + 60_000) {
+      const issuedAt = Math.floor(Date.now() / 1000);
+      const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+      const unsignedToken = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({
+        iss: credentials.client_email,
+        scope: "https://www.googleapis.com/auth/cloud-platform",
+        aud: "https://oauth2.googleapis.com/token",
+        iat: issuedAt,
+        exp: issuedAt + 3600,
+      })}`;
+      const signature = createSign("RSA-SHA256").update(unsignedToken).sign(credentials.private_key, "base64url");
+      const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          assertion: `${unsignedToken}.${signature}`,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const tokenResult = await tokenResponse.json();
+      if (!tokenResponse.ok || typeof tokenResult.access_token !== "string") {
+        throw new Error("Google OCR could not authenticate with the configured service account.");
+      }
+      googleOcrToken = tokenResult.access_token;
+      googleOcrTokenExpiresAt = Date.now() + Number(tokenResult.expires_in || 3600) * 1000;
+    }
+
+    const response = await fetch("https://vision.googleapis.com/v1/images:annotate", {
+      method: "POST",
+      headers: { authorization: `Bearer ${googleOcrToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        requests: [{
+          image: { content: image },
+          features: [{ type: "DOCUMENT_TEXT_DETECTION" }],
+        }],
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const result = await response.json();
+    if (!response.ok || result?.responses?.[0]?.error) {
+      throw new Error(result?.responses?.[0]?.error?.message || "Google OCR could not recognize this handwriting.");
+    }
+    return ocrTextFromGoogleResponse(result);
+  }
+
+  function awsSigningKey(secret, date, region) {
+    const dateKey = createHmac("sha256", `AWS4${secret}`).update(date).digest();
+    const regionKey = createHmac("sha256", dateKey).update(region).digest();
+    const serviceKey = createHmac("sha256", regionKey).update("textract").digest();
+    return createHmac("sha256", serviceKey).update("aws4_request").digest();
+  }
+
+  async function awsOcrText(image) {
+    const accessKey = process.env.ASSIGNMENT_OCR_AWS_ACCESS_KEY_ID;
+    const secretKey = process.env.ASSIGNMENT_OCR_AWS_SECRET_ACCESS_KEY;
+    const region = process.env.ASSIGNMENT_OCR_AWS_REGION;
+    if (!accessKey || !secretKey || !region) {
+      throw new Error("AWS OCR credentials and region are not configured.");
+    }
+    const host = `textract.${region}.amazonaws.com`;
+    const target = "Textract.DetectDocumentText";
+    const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
+    const date = amzDate.slice(0, 8);
+    const sessionToken = process.env.ASSIGNMENT_OCR_AWS_SESSION_TOKEN;
+    const body = JSON.stringify({ Document: { Bytes: image } });
+    const headers = {
+      "content-type": "application/x-amz-json-1.1",
+      host,
+      "x-amz-date": amzDate,
+      "x-amz-target": target,
+      ...(sessionToken ? { "x-amz-security-token": sessionToken } : {}),
+    };
+    const signedHeaders = Object.keys(headers).sort();
+    const canonicalHeaders = signedHeaders.map((key) => `${key}:${headers[key].trim()}`).join("\n");
+    const payloadHash = createHash("sha256").update(body).digest("hex");
+    const canonicalRequest = [
+      "POST", "/", "", canonicalHeaders, signedHeaders.join(";"), payloadHash,
+    ].join("\n");
+    const scope = `${date}/${region}/textract/aws4_request`;
+    const stringToSign = [
+      "AWS4-HMAC-SHA256", amzDate, scope,
+      createHash("sha256").update(canonicalRequest).digest("hex"),
+    ].join("\n");
+    const signature = createHmac("sha256", awsSigningKey(secretKey, date, region))
+      .update(stringToSign).digest("hex");
+    headers.authorization = `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${signedHeaders.join(";")}, Signature=${signature}`;
+
+    const response = await fetch(`https://${host}/`, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(20_000),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result?.Message || "AWS Textract could not recognize this handwriting.");
+    }
+    return (result.Blocks || [])
+      .filter((block) => block.BlockType === "LINE" && typeof block.Text === "string")
+      .map((block) => block.Text)
+      .join("\n");
+  }
+
+async function recognizeAssignmentHandwriting(image) {
+  const provider = process.env.ASSIGNMENT_OCR_PROVIDER?.toLowerCase();
+  if (provider === "google") return googleOcrText(image);
+  if (provider === "aws") return awsOcrText(image);
+  throw new Error("Cloud OCR is not configured. Set ASSIGNMENT_OCR_PROVIDER to google or aws.");
 }
 
 function studentDisplayName(user) {
@@ -1026,6 +1172,30 @@ app.post("/api/classrooms/:id/end", async (req, res, next) => {
 });
 
 app.use("/api/assignments", requireSupabaseIntegration, authenticate);
+
+app.post("/api/assignments/ocr", async (req, res) => {
+  if (userRole(req.user) !== "teacher") return res.status(403).json({ error: "Only teachers can recognize assignment questions." });
+  if (!userClassIds(req.user).length) return res.status(403).json({ error: "You are not assigned to a class." });
+  const image = req.body?.image;
+  if (typeof image !== "string" || image.length > 6_000_000
+    || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(image)) {
+    return res.status(400).json({ error: "Provide one PNG handwriting page within the 6 MB limit." });
+  }
+  const provider = process.env.ASSIGNMENT_OCR_PROVIDER?.toLowerCase();
+  if (!["google", "aws"].includes(provider)) {
+    return res.status(503).json({ error: "Institutional OCR is not configured. Choose Google Cloud Vision or AWS Textract." });
+  }
+  if (!allowAssignmentOcrRequest(req.user.id)) {
+    return res.status(429).json({ error: "OCR request limit reached. Please wait before recognizing more handwriting." });
+  }
+  try {
+    const recognizedText = await recognizeAssignmentHandwriting(image.slice(image.indexOf(",") + 1));
+    return res.json({ recognizedText });
+  } catch (error) {
+    console.error("Assignment handwriting recognition failed.", error);
+    return res.status(502).json({ error: error.message || "Handwriting recognition is temporarily unavailable." });
+  }
+});
 
 app.get("/api/assignments", async (req, res, next) => {
   try {

@@ -111,8 +111,20 @@ their role and class IDs, for example
 `{"role":"student","class_ids":["grade10-a"]}`. Teachers can publish assignments
 for their classes; students receive individual submissions, autosave typed and
 handwritten answers, and can view marks after the teacher publishes results.
-The API must be reachable at the same origin as the frontend or `/api` must be
-proxied to it. Set `APP_ORIGIN` to the frontend origin.
+Teachers can type questions or write/draw them on the notebook canvas. Handwritten
+question pages are retained as images and are automatically transcribed when an
+institutional OCR provider is configured; the transcription can be reviewed and
+edited before publishing. Set `ASSIGNMENT_OCR_PROVIDER` to `google` and provide
+`ASSIGNMENT_OCR_GOOGLE_SERVICE_ACCOUNT_JSON`, or set it to `aws` and provide
+`ASSIGNMENT_OCR_AWS_ACCESS_KEY_ID`, `ASSIGNMENT_OCR_AWS_SECRET_ACCESS_KEY`, and
+`ASSIGNMENT_OCR_AWS_REGION` (plus `ASSIGNMENT_OCR_AWS_SESSION_TOKEN` when using
+temporary credentials). Keep all OCR credentials server-side and grant only the
+provider permissions needed for image text detection. Without cloud credentials,
+the app uses browser text detection where available and keeps the original
+handwriting image if transcription is unavailable. Cloud OCR sends the page image
+to the configured institutional provider; the API limits each teacher to 30
+requests per minute. The API must be reachable at the same origin as the frontend
+or `/api` must be proxied to it. Set `APP_ORIGIN` to the frontend origin.
 
 ## Live audio/video classroom
 
