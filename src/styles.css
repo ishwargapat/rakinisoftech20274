@@ -704,6 +704,7 @@ td { height: 45px; padding: 7px 13px; border-top: 1px solid #f1f1f5; color: #646
 .livekit-mic-meter span { display: block; height: 100%; border-radius: inherit; background: #58a67e; transition: width .08s linear; }
 .livekit-error { display: flex; align-items: flex-start; gap: 6px; padding: 9px 10px; margin: 10px 0; border: 1px solid #f0d9d8; border-radius: 6px; color: #b8514c; background: #fff8f7; font-size: 8px; line-height: 1.5; }
 .livekit-error svg { flex: 0 0 auto; }
+.livekit-control-notice { padding: 7px 9px; margin: 8px 0; border: 1px solid #dcebe1; border-radius: 6px; color: #488260; background: #f7fcf8; font-size: 9px; }
 .livekit-session-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 12px; }
 .livekit-call-main, .livekit-side-panel > section, .livekit-board-section { padding: 12px; border: 1px solid #eceef3; border-radius: 9px; background: #fff; }
 .livekit-call-main { min-width: 0; background: #20233a; }

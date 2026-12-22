@@ -189,9 +189,17 @@ async function provisionRoom(meeting) {
   });
 }
 
-async function setParticipantMicrophone(roomName, identity, enabled) {
+async function setParticipantMicrophone(meetingId, roomName, identity, enabled) {
   const participant = await roomService.getParticipant(roomName, identity);
-  const sources = [TrackSource.CAMERA];
+  const { data: cameraPermission, error: cameraPermissionError } = await database
+    .from("classroom_camera_permissions")
+    .select("camera_enabled")
+    .eq("meeting_id", meetingId)
+    .eq("student_user_id", identity)
+    .maybeSingle();
+  if (cameraPermissionError) throw cameraPermissionError;
+  const cameraEnabled = cameraPermission?.camera_enabled !== false;
+  const sources = cameraEnabled ? [TrackSource.CAMERA] : [];
   if (enabled) sources.push(TrackSource.MICROPHONE);
   await roomService.updateParticipant(roomName, identity, {
     permission: {
@@ -202,7 +210,40 @@ async function setParticipantMicrophone(roomName, identity, enabled) {
     },
   });
   const microphoneTracks = participant.tracks.filter((track) => track.source === TrackSource.MICROPHONE);
-  await Promise.all(microphoneTracks.map((track) => roomService.mutePublishedTrack(
+  const cameraTracks = cameraEnabled ? [] : participant.tracks.filter((track) => track.source === TrackSource.CAMERA);
+  await Promise.all([...microphoneTracks.map((track) => roomService.mutePublishedTrack(
+    roomName,
+    identity,
+    track.sid,
+    !enabled,
+  )), ...cameraTracks.map((track) => roomService.mutePublishedTrack(
+    roomName,
+    identity,
+    track.sid,
+    true,
+  ))]);
+}
+
+async function setParticipantCamera(meetingId, roomName, identity, enabled) {
+  const participant = await roomService.getParticipant(roomName, identity);
+  const { data: speakerState, error: speakerStateError } = await database
+    .from("classroom_speaker_state")
+    .select("active_student_id")
+    .eq("meeting_id", meetingId)
+    .maybeSingle();
+  if (speakerStateError) throw speakerStateError;
+  const sources = enabled ? [TrackSource.CAMERA] : [];
+  if (speakerState?.active_student_id === identity) sources.push(TrackSource.MICROPHONE);
+  await roomService.updateParticipant(roomName, identity, {
+    permission: {
+      canSubscribe: true,
+      canPublish: true,
+      canPublishData: true,
+      canPublishSources: sources,
+    },
+  });
+  const cameraTracks = participant.tracks.filter((track) => track.source === TrackSource.CAMERA);
+  await Promise.all(cameraTracks.map((track) => roomService.mutePublishedTrack(
     roomName,
     identity,
     track.sid,
@@ -633,6 +674,17 @@ app.post("/api/classrooms/:id/token", async (req, res, next) => {
     if (!mayAccessSession(req.user, meeting)) return res.status(403).json({ error: "You are not enrolled in this class." });
     if (meeting.status !== "live") return res.status(409).json({ error: "The teacher has not started this class." });
     const teacher = userRole(req.user) === "teacher" && meeting.host_user_id === req.user.id;
+    let cameraEnabled = true;
+    if (!teacher) {
+      const { data: cameraPermission, error: cameraPermissionError } = await database
+        .from("classroom_camera_permissions")
+        .select("camera_enabled")
+        .eq("meeting_id", meeting.id)
+        .eq("student_user_id", req.user.id)
+        .maybeSingle();
+      if (cameraPermissionError) throw cameraPermissionError;
+      cameraEnabled = cameraPermission?.camera_enabled !== false;
+    }
     const displayName = req.user.user_metadata?.display_name || req.user.user_metadata?.full_name || req.user.email || "Class participant";
     const token = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, {
       identity: req.user.id,
@@ -645,10 +697,101 @@ app.post("/api/classrooms/:id/token", async (req, res, next) => {
       room: meeting.livekit_room_name,
       canSubscribe: true,
       canPublish: true,
-      ...(!teacher ? { canPublishSources: [TrackSource.CAMERA] } : {}),
+      ...(!teacher ? { canPublishSources: cameraEnabled ? [TrackSource.CAMERA] : [] } : {}),
       canPublishData: true,
     });
     return res.json({ token: await token.toJwt(), serverUrl: process.env.LIVEKIT_PUBLIC_URL, teacher });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/classrooms/:id/participants/:identity/camera", async (req, res, next) => {
+  try {
+    const meeting = await loadMeeting(req.params.id);
+    if (!meeting) return res.status(404).json({ error: "This classroom was not found." });
+    if (userRole(req.user) !== "teacher" || meeting.host_user_id !== req.user.id) {
+      return res.status(403).json({ error: "Only the host can change student camera permissions." });
+    }
+    if (meeting.status !== "live") return res.status(409).json({ error: "Camera permissions can only be changed during a live class." });
+    if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ error: "Camera permission must be enabled or disabled." });
+    if (!await validateStudentInClass(req.params.identity, meeting.class_id)) {
+      return res.status(404).json({ error: "The participant is not enrolled in this class." });
+    }
+    const { data: previous, error: readError } = await database.from("classroom_camera_permissions")
+      .select("camera_enabled")
+      .eq("meeting_id", meeting.id)
+      .eq("student_user_id", req.params.identity)
+      .maybeSingle();
+    if (readError) throw readError;
+    const { error: saveError } = await database.from("classroom_camera_permissions").upsert({
+      meeting_id: meeting.id,
+      student_user_id: req.params.identity,
+      camera_enabled: req.body.enabled,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: "meeting_id,student_user_id" });
+    if (saveError) throw saveError;
+    let connected = false;
+    try {
+      connected = await participantIsConnected(meeting.livekit_room_name, req.params.identity);
+      if (connected) {
+        await setParticipantCamera(meeting.id, meeting.livekit_room_name, req.params.identity, req.body.enabled);
+      }
+    } catch (permissionError) {
+      const rollback = previous
+        ? await database.from("classroom_camera_permissions").update({
+          camera_enabled: previous.camera_enabled,
+          updated_at: new Date().toISOString(),
+        }).eq("meeting_id", meeting.id).eq("student_user_id", req.params.identity)
+        : await database.from("classroom_camera_permissions").delete()
+          .eq("meeting_id", meeting.id).eq("student_user_id", req.params.identity);
+      if (rollback.error) console.error("Could not roll back the failed camera permission update.", rollback.error);
+      if (connected) {
+        try {
+          await setParticipantCamera(meeting.id, meeting.livekit_room_name, req.params.identity, previous?.camera_enabled !== false);
+        } catch (rollbackError) {
+          console.error("Could not restore the participant's LiveKit camera permission.", rollbackError);
+        }
+      }
+      throw permissionError;
+    }
+    return res.json({ cameraEnabled: req.body.enabled });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/classrooms/:id/participants/mute-all", async (req, res, next) => {
+  try {
+    const meeting = await loadMeeting(req.params.id);
+    if (!meeting) return res.status(404).json({ error: "This classroom was not found." });
+    if (userRole(req.user) !== "teacher" || meeting.host_user_id !== req.user.id) {
+      return res.status(403).json({ error: "Only the host can mute students." });
+    }
+    if (meeting.status !== "live") return res.status(409).json({ error: "Students can only be muted during a live class." });
+    const [participants, speakerResult] = await Promise.all([
+      roomService.listParticipants(meeting.livekit_room_name),
+      database.from("classroom_speaker_state").select("active_student_id").eq("meeting_id", meeting.id).maybeSingle(),
+    ]);
+    if (speakerResult.error) throw speakerResult.error;
+    const students = participants.filter((participant) => participant.identity !== meeting.host_user_id);
+    const results = await Promise.allSettled(students.map((participant) => (
+      setParticipantMicrophone(meeting.id, meeting.livekit_room_name, participant.identity, false)
+    )));
+    const failures = results.filter((result) => result.status === "rejected");
+    if (failures.length) {
+      console.error("Could not mute every student in the classroom.", failures.map((result) => result.reason));
+      throw new Error(`Could not mute ${failures.length} of ${students.length} student microphones.`);
+    }
+    const activeSpeakerId = speakerResult.data?.active_student_id;
+    if (activeSpeakerId) {
+      const { error: lowerError } = await database.rpc("lower_classroom_hand", {
+        p_meeting_id: meeting.id,
+        p_student_id: activeSpeakerId,
+      });
+      if (lowerError) throw lowerError;
+    }
+    return res.json({ mutedCount: students.length });
   } catch (error) {
     return next(error);
   }
@@ -699,7 +842,7 @@ app.delete("/api/classrooms/:id/hand", async (req, res, next) => {
     }
     if (meeting.status !== "live") return res.status(409).json({ error: "Hands can only be lowered during a live class." });
     if (await participantIsConnected(meeting.livekit_room_name, req.user.id)) {
-      await setParticipantMicrophone(meeting.livekit_room_name, req.user.id, false);
+      await setParticipantMicrophone(meeting.id, meeting.livekit_room_name, req.user.id, false);
     }
     const { error } = await database.rpc("lower_classroom_hand", {
       p_meeting_id: meeting.id,
@@ -766,7 +909,7 @@ app.delete("/api/classrooms/:id/participants/:identity/hand", async (req, res, n
       return res.status(404).json({ error: "The participant is not enrolled in this class." });
     }
     if (await participantIsConnected(meeting.livekit_room_name, req.params.identity)) {
-      await setParticipantMicrophone(meeting.livekit_room_name, req.params.identity, false);
+      await setParticipantMicrophone(meeting.id, meeting.livekit_room_name, req.params.identity, false);
     }
     const { error } = await database.rpc("lower_classroom_hand", {
       p_meeting_id: meeting.id,
@@ -797,10 +940,10 @@ app.post("/api/classrooms/:id/speakers/:identity", async (req, res, next) => {
     });
     if (grantError) return res.status(409).json({ error: "Only the first student in the raised-hand queue can speak, and only one student can speak at a time." });
     try {
-      await setParticipantMicrophone(meeting.livekit_room_name, req.params.identity, true);
+      await setParticipantMicrophone(meeting.id, meeting.livekit_room_name, req.params.identity, true);
     } catch (permissionError) {
       try {
-        await setParticipantMicrophone(meeting.livekit_room_name, req.params.identity, false);
+        await setParticipantMicrophone(meeting.id, meeting.livekit_room_name, req.params.identity, false);
       } catch (revokeError) {
         console.error("Could not revoke microphone access after a failed speaking grant.", revokeError);
       }
@@ -832,7 +975,7 @@ app.delete("/api/classrooms/:id/speakers/:identity", async (req, res, next) => {
       return res.status(409).json({ error: "This student does not currently have the speaking turn." });
     }
     if (await participantIsConnected(meeting.livekit_room_name, req.params.identity)) {
-      await setParticipantMicrophone(meeting.livekit_room_name, req.params.identity, false);
+      await setParticipantMicrophone(meeting.id, meeting.livekit_room_name, req.params.identity, false);
     }
     const { error } = await database.rpc("lower_classroom_hand", {
       p_meeting_id: meeting.id,

@@ -96,6 +96,7 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
   const [participants, setParticipants] = useState([]);
   const [connectionState, setConnectionState] = useState(ConnectionState.Disconnected);
   const [error, setError] = useState("");
+  const [controlNotice, setControlNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
   const [cameraEnabled, setCameraEnabled] = useState(false);
@@ -105,6 +106,9 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
   const [hands, setHands] = useState([]);
   const [activeSpeakerId, setActiveSpeakerId] = useState(null);
   const [speakerBusy, setSpeakerBusy] = useState(false);
+  const [muteAllBusy, setMuteAllBusy] = useState(false);
+  const [cameraPermissionBusy, setCameraPermissionBusy] = useState("");
+  const [cameraPermissions, setCameraPermissions] = useState({});
   const [chatText, setChatText] = useState("");
   const [chat, setChat] = useState([]);
   const [quality, setQuality] = useState(ConnectionQuality.Unknown);
@@ -136,6 +140,7 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
     latestLiveProjectRef.current = null;
     lastPublishedLiveProjectRef.current = null;
     teacherLiveProjectRef.current = null;
+    setCameraPermissions({});
   }, [meeting.id]);
 
   useEffect(() => {
@@ -709,6 +714,44 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
     }
   }
 
+  async function muteAllStudents() {
+    if (!room) return;
+    setMuteAllBusy(true);
+    try {
+      const result = await liveKitRequest(`/classrooms/${meeting.id}/participants/mute-all`, auth.session, { method: "POST" });
+      setActiveSpeakerId(null);
+      setControlNotice(`Muted ${result.mutedCount} student microphone${result.mutedCount === 1 ? "" : "s"}.`);
+      refreshParticipants(room);
+    } catch (muteError) {
+      console.error("Could not mute all student microphones.", muteError);
+      setError(muteError.message || "Student microphones could not all be muted.");
+    } finally {
+      setMuteAllBusy(false);
+    }
+  }
+
+  async function toggleStudentCameraPermission(participant) {
+    const currentPermission = cameraPermissions[participant.identity]
+      ?? participant.permissions?.canPublishSources?.includes(LIVEKIT_SOURCE_CAMERA)
+      ?? true;
+    setCameraPermissionBusy(participant.identity);
+    try {
+      const result = await liveKitRequest(
+        `/classrooms/${meeting.id}/participants/${encodeURIComponent(participant.identity)}/camera`,
+        auth.session,
+        { method: "POST", body: { enabled: !currentPermission } },
+      );
+      setCameraPermissions((current) => ({ ...current, [participant.identity]: result.cameraEnabled }));
+      setControlNotice(`Camera permission ${result.cameraEnabled ? "enabled" : "disabled"} for ${participant.name || "the student"}.`);
+      refreshParticipants(room);
+    } catch (permissionError) {
+      console.error("Could not change the student's camera permission.", permissionError);
+      setError(permissionError.message || "The student's camera permission could not be changed.");
+    } finally {
+      setCameraPermissionBusy("");
+    }
+  }
+
   async function sendChat(event) {
     event.preventDefault();
     const text = chatText.trim();
@@ -761,11 +804,13 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
     || participant.isLocal
     || (!isTeacher && participant.identity === meeting.hostIdentity)
   ));
+  const studentCameraAllowed = allowedSources.includes(LIVEKIT_SOURCE_CAMERA);
   const chatEnabled = room.localParticipant.permissions?.canPublishData !== false;
   return (
     <div className="livekit-session">
       {connectionState === ConnectionState.Reconnecting && <div className="livekit-reconnect-banner"><Wifi size={14} />Reconnecting to class… your room will resume automatically when the network returns.</div>}
       {error && <p className="livekit-error" role="alert"><CircleAlert size={14} />{error}</p>}
+      {isTeacher && controlNotice && <p className="livekit-control-notice" role="status">{controlNotice}</p>}
       <div className="livekit-session-grid">
         <main className="livekit-call-main">
           <div className="livekit-session-top">
@@ -781,11 +826,12 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
             {isTeacher
               ? <button className={`meeting-control${screenEnabled ? " meeting-control-active" : ""}`} onClick={toggleScreenShare}><MonitorUp size={16} /><span>{screenEnabled ? "Stop sharing" : "Share screen"}</span></button>
               : <button className={`meeting-control${handRaised ? " meeting-control-active" : ""}`} onClick={toggleRaisedHand}><Hand size={16} /><span>{handRaised ? "Lower hand" : "Raise hand"}</span></button>}
+            {isTeacher && <button className="meeting-control" onClick={muteAllStudents} disabled={muteAllBusy || speakerBusy || participants.length <= 1} aria-label="Mute all students"><MicOff size={16} /><span>{muteAllBusy ? "Muting students…" : "Mute all students"}</span></button>}
             {audioPlaybackBlocked && <button className="meeting-control" onClick={enableAudioPlayback}><Headphones size={16} /><span>Enable audio</span></button>}
             {isTeacher && <button className={`meeting-control${teacherCodingActive ? " meeting-control-active" : ""}`} onClick={toggleTeacherCoding} disabled={!chatEnabled}><Code2 size={16} /><span>{teacherCodingActive ? "Close live coding" : "Start live coding"}</span></button>}
             <button className="end-class-button" onClick={leave}><PhoneOff size={15} />{isTeacher ? "End class" : "Leave class"}</button>
           </div>
-          {!isTeacher && <p className="livekit-permission-note"><Shield size={13} />{allowedSources.includes(LIVEKIT_SOURCE_MICROPHONE) ? "Your microphone is approved. Use the microphone button to turn it on or off." : handRaised ? "Your hand is in the teacher's speaking queue. Wait for approval before speaking." : "Raise your hand to request microphone access. You control your own camera."}</p>}
+          {!isTeacher && <p className="livekit-permission-note"><Shield size={13} />{allowedSources.includes(LIVEKIT_SOURCE_MICROPHONE) ? "Your microphone is approved. Use the microphone button to turn it on or off." : handRaised ? "Your hand is in the teacher's speaking queue. Wait for approval before speaking." : "Raise your hand to request microphone access."} {studentCameraAllowed ? "Your teacher allows camera use; you control when it is on." : "Your teacher has disabled your camera."}</p>}
         </main>
         <aside className="livekit-side-panel">
           <section className="livekit-participants-panel">
@@ -796,7 +842,13 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
                 <div className="livekit-participant" key={participant.identity}>
                   <span className="livekit-participant-avatar">{(participant.name || participant.identity).slice(0, 1).toUpperCase()}</span>
                   <span className="livekit-participant-name"><strong>{participant.name || participant.identity}{participant.isLocal ? " (you)" : ""}</strong><small>{participant.isLocal && isTeacher ? "Teacher · Host" : participant.identity === activeSpeakerId ? "Speaking · approved by host" : participant.connectionQuality}</small></span>
-                  <span className="livekit-participant-status">{participant.isMicrophoneEnabled ? <Mic size={13} /> : <MicOff size={13} />}{participant.isCameraEnabled ? <Camera size={13} /> : <CameraOff size={13} />}</span>
+                  <span className="livekit-participant-status" aria-label={`Microphone ${participant.isMicrophoneEnabled ? "on" : "off"}, camera ${participant.isCameraEnabled ? "on" : "off"}`} title={`Microphone ${participant.isMicrophoneEnabled ? "on" : "off"} · Camera ${participant.isCameraEnabled ? "on" : "off"}`}>{participant.isMicrophoneEnabled ? <Mic size={13} /> : <MicOff size={13} />}{participant.isCameraEnabled ? <Camera size={13} /> : <CameraOff size={13} />}</span>
+                  {isTeacher && !participant.isLocal && (() => {
+                    const cameraAllowed = cameraPermissions[participant.identity]
+                      ?? participant.permissions?.canPublishSources?.includes(LIVEKIT_SOURCE_CAMERA)
+                      ?? true;
+                    return <div className="livekit-permission-buttons"><button disabled={cameraPermissionBusy === participant.identity} onClick={() => toggleStudentCameraPermission(participant)}>{cameraPermissionBusy === participant.identity ? "Updating…" : cameraAllowed ? "Disable camera" : "Allow camera"}</button></div>;
+                  })()}
                   {isTeacher && handIndex >= 0 && <span className="host-pill">HAND {handIndex + 1}</span>}
                   {isTeacher && participant.identity === activeSpeakerId && <div className="livekit-permission-buttons">
                     <button disabled={speakerBusy} onClick={() => stopStudentSpeaking(participant.identity)}>Stop speaking</button>

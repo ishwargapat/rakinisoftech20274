@@ -127,7 +127,7 @@ short-lived room token, and a Supabase `classroom_sessions` table. To enable it:
    `VITE_SUPABASE_ANON_KEY`, and `VITE_LIVEKIT_URL` to the corresponding public
    project and WSS values. The `VITE_` variables are public browser settings;
    never put the service role key or LiveKit API secret in a `VITE_` variable.
-2. Apply all four SQL migrations in `supabase/migrations/` to the Supabase project.
+2. Apply all five SQL migrations in `supabase/migrations/` to the Supabase project.
 3. Assign users server-managed Supabase `app_metadata`: teachers need
    `{"role":"teacher","class_ids":["grade10-a"]}` and students need
    `{"role":"student","class_ids":["grade10-a"]}` for the matching class.
@@ -145,8 +145,10 @@ and a pre-join camera/microphone preview plus speaker test. Students join with
 camera access and control their own camera; microphone publishing is disabled
 until the student raises a hand and the teacher approves them. The server keeps
 an ordered, database-backed hand queue and allows only one approved student
-microphone at a time. Teachers can stop the active speaker, dismiss raised
-hands, share a screen, and use class chat; they control only their own camera.
+microphone at a time. Teachers can mute all students, stop the active speaker,
+dismiss raised hands, and individually allow or disable each student's camera.
+Students control when to turn on an allowed camera. Teachers can also share a
+screen and use class chat.
 Teachers see the full participant list, while students see only the teacher's
 video/name and the current student count. Rooms allow up to 100 students plus
 the teacher. Meeting links are listed for enrolled users in the app.
