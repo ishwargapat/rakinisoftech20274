@@ -7,6 +7,10 @@ import { randomUUID } from "node:crypto";
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
+const compilerMaxProjectBytes = Number(process.env.COMPILER_MAX_PROJECT_BYTES || 50 * 1024 * 1024);
+if (!Number.isSafeInteger(compilerMaxProjectBytes) || compilerMaxProjectBytes < 1) {
+  throw new Error("COMPILER_MAX_PROJECT_BYTES must be a positive safe integer.");
+}
 const allowedOrigins = (process.env.APP_ORIGIN || "http://localhost:5173,http://127.0.0.1:5173")
   .split(",").map((origin) => origin.trim()).filter(Boolean);
 
@@ -16,10 +20,11 @@ app.use(cors({
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
     return callback(new Error("Origin is not allowed."));
   },
-  methods: ["GET", "POST", "DELETE"],
+  methods: ["GET", "POST", "PUT", "DELETE"],
   allowedHeaders: ["Authorization", "Content-Type"],
 }));
-app.use(express.json({ limit: "8mb" }));
+const standardJsonBody = express.json({ limit: "8mb" });
+app.use((req, res, next) => (req.path.startsWith("/api/compiler") ? next() : standardJsonBody(req, res, next)));
 
 const requiredSupabaseConfig = [
   "SUPABASE_URL",
@@ -86,6 +91,57 @@ function userRole(user) {
 function userClassIds(user) {
   const ids = user.app_metadata?.class_ids;
   return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
+}
+
+const compilerLanguages = new Set([
+  "javascript", "typescript", "python", "cpp", "c", "java", "php", "go", "rust",
+  "ruby", "kotlin", "swift", "csharp", "r", "dart", "sql", "html", "css", "bash", "assembly",
+]);
+
+function normalizeCompilerProject(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const { name, language, className = "", subject = "", files, status = "in_progress" } = body;
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 160) return null;
+  if (typeof language !== "string" || !compilerLanguages.has(language)) return null;
+  if (typeof className !== "string" || className.length > 120 || typeof subject !== "string" || subject.length > 120) return null;
+  if (!["in_progress", "completed"].includes(status) || !Array.isArray(files) || files.length < 1 || files.length > 10_000) return null;
+  const ids = new Set();
+  const names = new Set();
+  for (const file of files) {
+    if (!file || typeof file.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(file.id) || ids.has(file.id)) return null;
+    if (typeof file.name !== "string" || !file.name.trim() || file.name.length > 500 || file.name.includes("/") || file.name.includes("\\")
+      || file.name === "." || file.name === "..") return null;
+    if (typeof file.content !== "string" || (file.folder != null && typeof file.folder !== "string")
+      || (file.folder || "").includes("\\")) return null;
+    const path = file.folder ? `${file.folder}/${file.name}` : file.name;
+    if (path.split("/").some((part) => !part || part === "." || part === "..") || names.has(path)) return null;
+    ids.add(file.id);
+    names.add(path);
+  }
+  const byteSize = Buffer.byteLength(JSON.stringify(files), "utf8");
+  if (!Number.isSafeInteger(compilerMaxProjectBytes) || compilerMaxProjectBytes < 1 || byteSize > compilerMaxProjectBytes) return null;
+  return { name: name.trim(), language, className: className.trim(), subject: subject.trim(), files, status, byteSize };
+}
+
+function compilerProjectTooLarge(body) {
+  return Array.isArray(body?.files)
+    && Buffer.byteLength(JSON.stringify(body.files), "utf8") > compilerMaxProjectBytes;
+}
+
+function compilerProjectResponse(project) {
+  return {
+    id: project.id,
+    name: project.name,
+    language: project.language,
+    className: project.class_name,
+    subject: project.subject,
+    files: project.files,
+    status: project.status,
+    revision: project.current_revision,
+    size: project.byte_size,
+    createdAt: project.created_at,
+    updatedAt: project.updated_at,
+  };
 }
 
 function mayAccessSession(user, meeting) {
@@ -273,6 +329,200 @@ async function loadAccessibleAssignment(id, user) {
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, liveClassroomConfigured: integrationConfigured });
+});
+
+app.use(
+  "/api/compiler",
+  express.json({ limit: process.env.COMPILER_MAX_REQUEST_SIZE || "52mb" }),
+  requireSupabaseIntegration,
+  authenticate,
+);
+
+app.get("/api/compiler/projects", async (req, res, next) => {
+  try {
+    if (!["student", "teacher"].includes(userRole(req.user))) {
+      return res.status(403).json({ error: "Only students and teachers can access compiler projects." });
+    }
+    const { data, error } = await database.from("compiler_projects")
+      .select("id,name,language,class_name,subject,status,current_revision,byte_size,created_at,updated_at")
+      .eq("user_id", req.user.id).order("updated_at", { ascending: false });
+    if (error) throw error;
+    return res.json({ projects: data.map(compilerProjectResponse) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/compiler/projects", async (req, res, next) => {
+  try {
+    if (!["student", "teacher"].includes(userRole(req.user))) {
+      return res.status(403).json({ error: "Only students and teachers can create compiler projects." });
+    }
+    if (compilerProjectTooLarge(req.body)) return res.status(413).json({ error: "The project exceeds COMPILER_MAX_PROJECT_BYTES." });
+    const project = normalizeCompilerProject(req.body);
+    if (!project) return res.status(400).json({ error: "The project is invalid or exceeds the configured project size." });
+    const id = typeof req.body?.projectId === "string"
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(req.body.projectId)
+      ? req.body.projectId
+      : randomUUID();
+    const { error } = await database.rpc("create_compiler_project", {
+      p_id: id,
+      p_user_id: req.user.id,
+      p_name: project.name,
+      p_language: project.language,
+      p_class_name: project.className,
+      p_subject: project.subject,
+      p_files: project.files,
+      p_status: project.status,
+      p_byte_size: project.byteSize,
+    });
+    if (error) {
+      const { data: existing, error: loadError } = await database.from("compiler_projects")
+        .select("*").eq("id", id).eq("user_id", req.user.id).maybeSingle();
+      if (loadError) throw loadError;
+      if (!existing) throw error;
+      const isSameProject = existing.name === project.name
+        && existing.language === project.language
+        && existing.class_name === project.className
+        && existing.subject === project.subject
+        && existing.status === project.status
+        && JSON.stringify(existing.files) === JSON.stringify(project.files);
+      if (!isSameProject) {
+        return res.status(409).json({ error: "This project ID already exists with different content. Your local edits are preserved." });
+      }
+      return res.status(200).json({ project: compilerProjectResponse(existing) });
+    }
+    const { data, error: loadError } = await database.from("compiler_projects")
+      .select("*").eq("id", id).eq("user_id", req.user.id).single();
+    if (loadError) throw loadError;
+    return res.status(201).json({ project: compilerProjectResponse(data) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/compiler/projects/:id", async (req, res, next) => {
+  try {
+    const { data, error } = await database.from("compiler_projects")
+      .select("*").eq("id", req.params.id).eq("user_id", req.user.id).maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: "This project was not found." });
+    return res.json({ project: compilerProjectResponse(data) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/compiler/projects/:id/versions", async (req, res, next) => {
+  try {
+    const { data: project, error: projectError } = await database.from("compiler_projects")
+      .select("id").eq("id", req.params.id).eq("user_id", req.user.id).maybeSingle();
+    if (projectError) throw projectError;
+    if (!project) return res.status(404).json({ error: "This project was not found." });
+    const { data, error } = await database.from("compiler_project_versions")
+      .select("revision,byte_size,created_at").eq("project_id", project.id).order("revision", { ascending: false });
+    if (error) throw error;
+    return res.json({
+      versions: data.map((version) => ({
+        revision: version.revision,
+        size: version.byte_size,
+        createdAt: version.created_at,
+      })),
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/compiler/projects/:id/restore", async (req, res, next) => {
+  try {
+    const { revision, expectedRevision } = req.body || {};
+    if (!Number.isInteger(revision) || revision < 1 || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      return res.status(400).json({ error: "Choose a valid project version to restore." });
+    }
+    const { data: ownedProject, error: projectError } = await database.from("compiler_projects")
+      .select("id").eq("id", req.params.id).eq("user_id", req.user.id).maybeSingle();
+    if (projectError) throw projectError;
+    if (!ownedProject) return res.status(404).json({ error: "This project was not found." });
+    const { data: version, error: versionError } = await database.from("compiler_project_versions")
+      .select("snapshot").eq("project_id", req.params.id).eq("revision", revision).maybeSingle();
+    if (versionError) throw versionError;
+    if (!version) return res.status(404).json({ error: "This project version was not found." });
+    const project = normalizeCompilerProject(version.snapshot);
+    if (!project) return res.status(409).json({ error: "This saved version cannot be restored." });
+    const { data: saved, error } = await database.rpc("save_compiler_project", {
+      p_project_id: req.params.id,
+      p_user_id: req.user.id,
+      p_expected_revision: expectedRevision,
+      p_name: project.name,
+      p_language: project.language,
+      p_class_name: project.className,
+      p_subject: project.subject,
+      p_files: project.files,
+      p_status: project.status,
+      p_byte_size: project.byteSize,
+    });
+    if (error) throw error;
+    if (!saved) return res.status(409).json({ error: "This project changed on another device. Reload it before restoring a version." });
+    const { data, error: loadError } = await database.from("compiler_projects")
+      .select("*").eq("id", req.params.id).eq("user_id", req.user.id).single();
+    if (loadError) throw loadError;
+    return res.json({ project: compilerProjectResponse(data) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.put("/api/compiler/projects/:id", async (req, res, next) => {
+  try {
+    if (!["student", "teacher"].includes(userRole(req.user))) {
+      return res.status(403).json({ error: "Only students and teachers can update compiler projects." });
+    }
+    const expectedRevision = req.body?.expectedRevision;
+    if (compilerProjectTooLarge(req.body)) return res.status(413).json({ error: "The project exceeds COMPILER_MAX_PROJECT_BYTES." });
+    const project = normalizeCompilerProject(req.body);
+    if (!project || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      return res.status(400).json({ error: "The project or expected revision is invalid or exceeds the configured project size." });
+    }
+    const { data: saved, error } = await database.rpc("save_compiler_project", {
+      p_project_id: req.params.id,
+      p_user_id: req.user.id,
+      p_expected_revision: expectedRevision,
+      p_name: project.name,
+      p_language: project.language,
+      p_class_name: project.className,
+      p_subject: project.subject,
+      p_files: project.files,
+      p_status: project.status,
+      p_byte_size: project.byteSize,
+    });
+    if (error) throw error;
+    if (!saved) {
+      const { data: current, error: loadError } = await database.from("compiler_projects")
+        .select("*").eq("id", req.params.id).eq("user_id", req.user.id).maybeSingle();
+      if (loadError) throw loadError;
+      if (!current) return res.status(404).json({ error: "This project was not found." });
+      return res.status(409).json({ error: "This project changed on another device. Your unsaved edits are preserved locally.", project: compilerProjectResponse(current) });
+    }
+    const { data, error: loadError } = await database.from("compiler_projects")
+      .select("*").eq("id", req.params.id).eq("user_id", req.user.id).single();
+    if (loadError) throw loadError;
+    return res.json({ project: compilerProjectResponse(data) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete("/api/compiler/projects/:id", async (req, res, next) => {
+  try {
+    const { data, error } = await database.from("compiler_projects")
+      .delete().eq("id", req.params.id).eq("user_id", req.user.id).select("id").maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: "This project was not found." });
+    return res.json({ deleted: true });
+  } catch (error) {
+    return next(error);
+  }
 });
 
 app.use("/api/classrooms", requireIntegration, authenticate);
@@ -890,6 +1140,9 @@ app.post("/api/assignments/:id/submissions/:submissionId/grade", async (req, res
 app.use((error, _req, res, _next) => {
   console.error("Classroom API request failed.", error);
   if (res.headersSent) return;
+  if (error.type === "entity.too.large") {
+    return res.status(413).json({ error: "The request exceeds the configured project upload limit." });
+  }
   return res.status(500).json({ error: "The classroom service could not complete this request." });
 });
 

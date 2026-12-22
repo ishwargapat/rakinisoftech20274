@@ -3,12 +3,15 @@ import {
   Camera,
   CameraOff,
   Check,
+  Code2,
   CircleAlert,
   Hand,
   Headphones,
+  Maximize2,
   MessageCircle,
   Mic,
   MicOff,
+  Minimize2,
   MonitorUp,
   PhoneOff,
   Send,
@@ -26,6 +29,7 @@ import {
   VideoPresets,
 } from "livekit-client";
 import { liveKitRequest } from "./livekitApi.js";
+import OnlineCompiler from "./OnlineCompiler.jsx";
 
 const audioCaptureDefaults = {
   autoGainControl: true,
@@ -35,6 +39,23 @@ const audioCaptureDefaults = {
 };
 const LIVEKIT_SOURCE_CAMERA = 1;
 const LIVEKIT_SOURCE_MICROPHONE = 2;
+const LIVE_CODE_CHUNK_SIZE = 8 * 1024;
+const LIVE_CODE_MAX_BYTES = 52 * 1024 * 1024;
+
+function base64FromBytes(bytes) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x4000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x4000));
+  }
+  return btoa(binary);
+}
+
+function bytesFromBase64(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
 
 function MediaElement({ track, kind, label }) {
   const elementRef = useRef(null);
@@ -89,12 +110,33 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
   const [quality, setQuality] = useState(ConnectionQuality.Unknown);
   const [deviceStatus, setDeviceStatus] = useState("");
   const [microphoneLevel, setMicrophoneLevel] = useState(0);
+  const [teacherCodingActive, setTeacherCodingActive] = useState(false);
+  const [hasLiveCodingStarted, setHasLiveCodingStarted] = useState(false);
+  const [teacherLiveProject, setTeacherLiveProject] = useState(null);
+  const [liveCodingExpanded, setLiveCodingExpanded] = useState(true);
+  const [liveCodingMaximized, setLiveCodingMaximized] = useState(false);
+  const [liveCodingStatus, setLiveCodingStatus] = useState("Connected");
+  const liveCodeTransfersRef = useRef(new Map());
+  const livePublishTimerRef = useRef(0);
+  const livePublishRunningRef = useRef(false);
+  const latestLiveProjectRef = useRef(null);
+  const lastPublishedLiveProjectRef = useRef(null);
+  const teacherCodingActiveRef = useRef(teacherCodingActive);
+  const teacherLiveProjectRef = useRef(null);
+  teacherCodingActiveRef.current = teacherCodingActive;
   const previewRef = useRef(null);
   const previewStreamRef = useRef(null);
   const microphoneContextRef = useRef(null);
   const microphoneFrameRef = useRef(0);
   const audioContextRef = useRef(null);
   const isTeacher = role === "teacher";
+
+  useEffect(() => {
+    liveCodeTransfersRef.current.clear();
+    latestLiveProjectRef.current = null;
+    lastPublishedLiveProjectRef.current = null;
+    teacherLiveProjectRef.current = null;
+  }, [meeting.id]);
 
   useEffect(() => {
     if (previewRef.current && previewStreamRef.current) {
@@ -128,6 +170,8 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
   }
 
   useEffect(() => () => {
+    window.clearTimeout(livePublishTimerRef.current);
+    liveCodeTransfersRef.current.clear();
     previewStreamRef.current?.getTracks().forEach((track) => track.stop());
     window.cancelAnimationFrame(microphoneFrameRef.current);
     if (microphoneContextRef.current && microphoneContextRef.current.state !== "closed") microphoneContextRef.current.close();
@@ -243,6 +287,161 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
     }
   }
 
+  function receiveLiveCodeChunk(message, participant) {
+    if (isTeacher || participant.identity !== meeting.hostIdentity) return;
+    if (typeof message.transferId !== "string" || !Number.isInteger(message.part)
+      || !Number.isInteger(message.total) || message.total < 1 || message.total > 7000
+      || message.part < 0 || message.part >= message.total
+      || typeof message.data !== "string" || message.data.length > 11000) return;
+
+    const transfers = liveCodeTransfersRef.current;
+    if (message.part === 0) transfers.clear();
+    let transfer = transfers.get(message.transferId);
+    if (!transfer) {
+      if (message.part !== 0) return;
+      transfer = { total: message.total, chunks: new Array(message.total), size: 0, count: 0 };
+      transfers.set(message.transferId, transfer);
+    }
+    if (transfer.total !== message.total || transfer.chunks[message.part]) return;
+    const chunk = bytesFromBase64(message.data);
+    transfer.size += chunk.byteLength;
+    if (transfer.size > LIVE_CODE_MAX_BYTES) {
+      transfers.clear();
+      setLiveCodingStatus("Synchronization error");
+      return;
+    }
+    transfer.chunks[message.part] = chunk;
+    transfer.count += 1;
+    setLiveCodingStatus("Synchronizing");
+    if (transfer.count !== transfer.total) return;
+
+    const bytes = new Uint8Array(transfer.size);
+    let offset = 0;
+    transfer.chunks.forEach((part) => {
+      bytes.set(part, offset);
+      offset += part.byteLength;
+    });
+    transfers.clear();
+    const project = JSON.parse(new TextDecoder().decode(bytes));
+    if (!project || typeof project.language !== "string" || !Array.isArray(project.files)
+      || project.files.some((file) => !file || typeof file.name !== "string" || typeof file.content !== "string")) {
+      setLiveCodingStatus("Synchronization error");
+      return;
+    }
+    let sharedProject = project;
+    if (project.delta && teacherLiveProjectRef.current) {
+      const previous = teacherLiveProjectRef.current;
+      const files = new Map(previous.files.map((file) => [file.id, file]));
+      (project.removedFileIds || []).forEach((id) => files.delete(id));
+      project.files.forEach((file) => files.set(file.id, file));
+      sharedProject = { ...previous, ...project, files: [...files.values()] };
+      delete sharedProject.delta;
+      delete sharedProject.removedFileIds;
+    }
+    teacherLiveProjectRef.current = sharedProject;
+    setTeacherLiveProject(sharedProject);
+    setLiveCodingStatus("Teacher Coding Active");
+  }
+
+  function broadcastLiveProject(project, destinationIdentity, activeRoom = room) {
+    if (!activeRoom || !isTeacher || !teacherCodingActiveRef.current) return;
+    teacherLiveProjectRef.current = project;
+    latestLiveProjectRef.current = { project, destinationIdentity, activeRoom };
+    window.clearTimeout(livePublishTimerRef.current);
+    setLiveCodingStatus("Synchronizing");
+    livePublishTimerRef.current = window.setTimeout(() => void drainLiveProjectQueue(), 500);
+  }
+
+  async function drainLiveProjectQueue() {
+    if (livePublishRunningRef.current) return;
+    livePublishRunningRef.current = true;
+    try {
+      while (latestLiveProjectRef.current && teacherCodingActiveRef.current) {
+        const { project, destinationIdentity, activeRoom } = latestLiveProjectRef.current;
+        latestLiveProjectRef.current = null;
+        const previous = destinationIdentity ? null : lastPublishedLiveProjectRef.current;
+        const previousFiles = new Map((previous?.files || []).map((file) => [file.id, file]));
+        const nextFiles = new Map((project.files || []).map((file) => [file.id, file]));
+        const changedFiles = (project.files || []).filter((file) => {
+          const old = previousFiles.get(file.id);
+          return !old || old.name !== file.name || old.folder !== file.folder || old.content !== file.content;
+        });
+        const removedFileIds = previous
+          ? [...previousFiles.keys()].filter((id) => !nextFiles.has(id))
+          : [];
+        const delta = Boolean(previous && previous.projectId === project.projectId);
+        const payload = delta
+          ? { ...project, files: changedFiles, removedFileIds, delta: true }
+          : project;
+        const bytes = new TextEncoder().encode(JSON.stringify(payload));
+        if (bytes.byteLength > LIVE_CODE_MAX_BYTES) {
+          setLiveCodingStatus("Synchronization error");
+          continue;
+        }
+        const transferId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+        const total = Math.ceil(bytes.byteLength / LIVE_CODE_CHUNK_SIZE);
+        for (let part = 0; part < total; part += 1) {
+          if (!teacherCodingActiveRef.current) break;
+          const data = base64FromBytes(bytes.subarray(
+            part * LIVE_CODE_CHUNK_SIZE,
+            Math.min(bytes.length, (part + 1) * LIVE_CODE_CHUNK_SIZE),
+          ));
+          await activeRoom.localParticipant.publishData(
+            new TextEncoder().encode(JSON.stringify({ type: "live-code-chunk", transferId, part, total, data })),
+            {
+              reliable: true,
+              topic: "rakini-live-code",
+              ...(destinationIdentity ? { destinationIdentities: [destinationIdentity] } : {}),
+            },
+          );
+        }
+        if (!destinationIdentity && teacherCodingActiveRef.current) lastPublishedLiveProjectRef.current = project;
+        if (teacherCodingActiveRef.current) setLiveCodingStatus("Teacher Coding Active");
+      }
+    } catch (syncError) {
+      console.error("Could not synchronize live compiler code.", syncError);
+      setLiveCodingStatus("Reconnecting");
+    } finally {
+      livePublishRunningRef.current = false;
+      if (latestLiveProjectRef.current && teacherCodingActiveRef.current) {
+        livePublishTimerRef.current = window.setTimeout(() => void drainLiveProjectQueue(), 0);
+      }
+    }
+  }
+
+  async function publishLiveCodingState(activeRoom, enabled, destinationIdentity) {
+    try {
+      await activeRoom.localParticipant.publishData(
+        new TextEncoder().encode(JSON.stringify({ type: "live-coding-state", enabled })),
+        {
+          reliable: true,
+          topic: "rakini-classroom",
+          ...(destinationIdentity ? { destinationIdentities: [destinationIdentity] } : {}),
+        },
+      );
+      return true;
+    } catch (syncError) {
+      console.error("Could not update live coding status.", syncError);
+      setLiveCodingStatus("Reconnecting");
+      return false;
+    }
+  }
+
+  async function toggleTeacherCoding() {
+    if (!isTeacher) return;
+    const enabled = !teacherCodingActive;
+    const sent = await publishMessage({ type: "live-coding-state", enabled });
+    if (!sent) return;
+    setTeacherCodingActive(enabled);
+    teacherCodingActiveRef.current = enabled;
+    if (enabled) setHasLiveCodingStarted(true);
+    setLiveCodingStatus(enabled ? "Teacher Coding Active" : "Connected");
+    if (!enabled) {
+      window.clearTimeout(livePublishTimerRef.current);
+      latestLiveProjectRef.current = null;
+    }
+  }
+
   async function connectToRoom() {
     setBusy(true);
     setError("");
@@ -274,6 +473,14 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
         RoomEvent.ParticipantPermissionsChanged,
         RoomEvent.ConnectionQualityChanged,
       ].forEach((eventName) => nextRoom.on(eventName, update));
+      nextRoom.on(RoomEvent.ParticipantConnected, (participant) => {
+        if (!isTeacher || !teacherCodingActiveRef.current) return;
+        void publishLiveCodingState(nextRoom, true, participant.identity).then((sent) => {
+          if (sent && teacherLiveProjectRef.current) {
+            broadcastLiveProject(teacherLiveProjectRef.current, participant.identity, nextRoom);
+          }
+        });
+      });
       nextRoom.on(RoomEvent.ConnectionStateChanged, (state) => {
         setConnectionState(state);
         update();
@@ -282,6 +489,14 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
       nextRoom.on(RoomEvent.Reconnected, () => {
         setConnectionState(ConnectionState.Connected);
         setError("");
+        if (isTeacher && teacherCodingActiveRef.current) {
+          lastPublishedLiveProjectRef.current = null;
+          void publishLiveCodingState(nextRoom, true).then((sent) => {
+            if (sent && teacherLiveProjectRef.current) broadcastLiveProject(teacherLiveProjectRef.current, undefined, nextRoom);
+          });
+        } else if (!isTeacher && teacherCodingActiveRef.current) {
+          setLiveCodingStatus("Synchronizing");
+        }
       });
       nextRoom.on(RoomEvent.Disconnected, () => {
         setConnectionState(ConnectionState.Disconnected);
@@ -291,7 +506,16 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
         if (!participant) return;
         try {
           const message = JSON.parse(new TextDecoder().decode(payload));
-          if (message.type === "hand") {
+          if (message.type === "live-coding-state"
+            && !isTeacher
+            && participant.identity === meeting.hostIdentity
+            && typeof message.enabled === "boolean") {
+            setTeacherCodingActive(message.enabled);
+            if (message.enabled) setHasLiveCodingStarted(true);
+            setLiveCodingStatus(message.enabled ? "Teacher Coding Active" : "Connected");
+          } else if (message.type === "live-code-chunk") {
+            receiveLiveCodeChunk(message, participant);
+          } else if (message.type === "hand") {
             if (!isTeacher && message.target === auth.user.id) {
               setHandRaised(Boolean(message.raised));
             }
@@ -548,6 +772,7 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
             <span className="live-indicator"><i />{connectionLabel(connectionState)}</span>
             <span className="livekit-quality"><Wifi size={13} />{quality}</span>
             <span>{isTeacher ? `${participants.length} participants` : `${studentCount} students attending`}</span>
+            {!isTeacher && <span className="live-coding-status"><Code2 size={13} />{connectionState === ConnectionState.Reconnecting ? "Reconnecting" : connectionState !== ConnectionState.Connected ? "Offline" : ["Synchronizing", "Reconnecting", "Synchronization error"].includes(liveCodingStatus) ? liveCodingStatus : teacherCodingActive ? "Teacher Coding Active · Student Coding Enabled" : "Connected"}</span>}
           </div>
           <div className="livekit-video-grid">{videoParticipants.map((participant) => <ParticipantVideo key={participant.identity} participant={participant} />)}</div>
           <div className="livekit-controls">
@@ -557,6 +782,7 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
               ? <button className={`meeting-control${screenEnabled ? " meeting-control-active" : ""}`} onClick={toggleScreenShare}><MonitorUp size={16} /><span>{screenEnabled ? "Stop sharing" : "Share screen"}</span></button>
               : <button className={`meeting-control${handRaised ? " meeting-control-active" : ""}`} onClick={toggleRaisedHand}><Hand size={16} /><span>{handRaised ? "Lower hand" : "Raise hand"}</span></button>}
             {audioPlaybackBlocked && <button className="meeting-control" onClick={enableAudioPlayback}><Headphones size={16} /><span>Enable audio</span></button>}
+            {isTeacher && <button className={`meeting-control${teacherCodingActive ? " meeting-control-active" : ""}`} onClick={toggleTeacherCoding} disabled={!chatEnabled}><Code2 size={16} /><span>{teacherCodingActive ? "Close live coding" : "Start live coding"}</span></button>}
             <button className="end-class-button" onClick={leave}><PhoneOff size={15} />{isTeacher ? "End class" : "Leave class"}</button>
           </div>
           {!isTeacher && <p className="livekit-permission-note"><Shield size={13} />{allowedSources.includes(LIVEKIT_SOURCE_MICROPHONE) ? "Your microphone is approved. Use the microphone button to turn it on or off." : handRaised ? "Your hand is in the teacher's speaking queue. Wait for approval before speaking." : "Raise your hand to request microphone access. You control your own camera."}</p>}
@@ -591,6 +817,21 @@ export default function LiveKitClassroom({ meeting, auth, role, onLeave, onEnd, 
         </aside>
         {children && <section className="livekit-board-section">{children}</section>}
       </div>
+      {(teacherCodingActive || hasLiveCodingStarted) && <section hidden={!teacherCodingActive} className={`live-coding-workspace${liveCodingExpanded ? " live-coding-expanded" : ""}${liveCodingMaximized ? " live-coding-maximized" : ""}`}>
+        <header>
+          <span><Code2 size={15} /><strong>{isTeacher ? "Live coding workspace" : "Live coding with your teacher"}</strong><small className="live-coding-status"><i />{liveCodingStatus}</small></span>
+          <div>{isTeacher && <button onClick={() => setLiveCodingMaximized((value) => !value)} aria-label={liveCodingMaximized ? "Restore coding workspace size" : "Maximize coding workspace"}>{liveCodingMaximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>}<button onClick={() => setLiveCodingExpanded((value) => !value)} aria-label={liveCodingExpanded ? "Minimize coding workspace" : "Expand coding workspace"}>{liveCodingExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button></div>
+        </header>
+        <div hidden={!liveCodingExpanded} className="live-coding-content"><OnlineCompiler
+            role={isTeacher ? "teacher" : "student"}
+            auth={auth}
+            classes={[meeting.className]}
+            subjects={[{ subjects: [meeting.subject] }]}
+            liveMode={teacherCodingActive}
+            sharedLiveProject={!isTeacher ? teacherLiveProject : null}
+            onLiveProjectChange={isTeacher ? broadcastLiveProject : undefined}
+          /></div>
+      </section>}
       <div className="livekit-audio-renderer">{participants.flatMap((participant) => (
         participant.audioTrackPublications ? [...participant.audioTrackPublications.values()] : []
       )).filter((publication) => publication.track && !publication.track.isLocal).map((publication) => (

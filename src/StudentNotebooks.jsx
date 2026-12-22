@@ -12,13 +12,13 @@ import {
 } from "lucide-react";
 import InteractiveWhiteboard, { getWhiteboardStorageKey } from "./InteractiveWhiteboard.jsx";
 import { getNotebookForSubject, getStudentNotebookSessionId, notebookSubjects } from "./notebookData.js";
+import { readWhiteboardDocument, writeWhiteboardDocument } from "./whiteboardStorage.js";
 
-function readNotebookDetails(notebook) {
+async function readNotebookDetails(notebook) {
   const sessionId = getStudentNotebookSessionId(notebook.id);
   try {
-    const raw = localStorage.getItem(getWhiteboardStorageKey(sessionId));
-    if (!raw) return { pageCount: 0, updatedAt: null };
-    const document = JSON.parse(raw);
+    const document = await readWhiteboardDocument(getWhiteboardStorageKey(sessionId));
+    if (!document) return { pageCount: 0, updatedAt: null };
     return { pageCount: document.pageCount || 1, updatedAt: document.updatedAt || null };
   } catch (error) {
     console.error(`Could not read the ${notebook.subject} notebook.`, error);
@@ -60,8 +60,8 @@ export default function StudentNotebooks({ sharedNotes, onOpenSharedNotes, initi
   ));
 
   const refreshMetadata = useCallback(() => {
-    const next = Object.fromEntries(notebookSubjects.map((notebook) => [notebook.id, readNotebookDetails(notebook)]));
-    setMetadata(next);
+    Promise.all(notebookSubjects.map(async (notebook) => [notebook.id, await readNotebookDetails(notebook)]))
+      .then((entries) => setMetadata(Object.fromEntries(entries)));
   }, []);
 
   useEffect(() => {
@@ -79,12 +79,22 @@ export default function StudentNotebooks({ sharedNotes, onOpenSharedNotes, initi
     window.addEventListener("online", updateNetworkStatus);
     window.addEventListener("offline", updateNetworkStatus);
     window.addEventListener("rakini-notebook-updated", handleNotebookUpdate);
-    window.addEventListener("storage", refreshMetadata);
+    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("rakini-whiteboard");
+    if (channel) {
+      channel.onmessage = (event) => {
+        const notebook = notebookSubjects.find((item) => getWhiteboardStorageKey(getStudentNotebookSessionId(item.id)) === event.data?.key);
+        if (!notebook || !event.data.document) return;
+        setMetadata((current) => ({
+          ...current,
+          [notebook.id]: { pageCount: event.data.document.pageCount || 1, updatedAt: event.data.document.updatedAt || null },
+        }));
+      };
+    }
     return () => {
       window.removeEventListener("online", updateNetworkStatus);
       window.removeEventListener("offline", updateNetworkStatus);
       window.removeEventListener("rakini-notebook-updated", handleNotebookUpdate);
-      window.removeEventListener("storage", refreshMetadata);
+      channel?.close();
     };
   }, [refreshMetadata]);
 
@@ -103,17 +113,17 @@ export default function StudentNotebooks({ sharedNotes, onOpenSharedNotes, initi
     setMetadata((current) => ({ ...current, [notebook.id]: details }));
   }
 
-  function saveTeacherNotes() {
+  async function saveTeacherNotes() {
     if (!sharedNotes) return;
     const notebook = notebookSubjects.find((item) => item.id === sharedNotebookId);
     const sourceSessionId = sharedNotes.meetingId;
     try {
-      const source = localStorage.getItem(getWhiteboardStorageKey(sourceSessionId));
+      const source = await readWhiteboardDocument(getWhiteboardStorageKey(sourceSessionId));
       if (!source) throw new Error("The shared whiteboard is not available in this browser.");
-      const document = JSON.parse(source);
+      const document = source;
       const updatedAt = new Date().toISOString();
       const targetSessionId = getStudentNotebookSessionId(notebook.id);
-      localStorage.setItem(getWhiteboardStorageKey(targetSessionId), JSON.stringify({ ...document, updatedAt }));
+      await writeWhiteboardDocument(getWhiteboardStorageKey(targetSessionId), { ...document, updatedAt });
       setMetadata((current) => ({
         ...current,
         [notebook.id]: { pageCount: document.pageCount || 1, updatedAt },

@@ -37,7 +37,8 @@ import {
 import StudentNotebooks from "./StudentNotebooks.jsx";
 import Assignments from "./Assignments.jsx";
 import Examinations, { StudentExamNotices } from "./Examinations.jsx";
-import { OnlineCompiler, VideoLectures } from "./OnlineLearning.jsx";
+import OnlineCompiler from "./OnlineCompiler.jsx";
+import { VideoLectures } from "./OnlineLearning.jsx";
 import { StudentDigitalLibrary, TeacherDigitalLibrary } from "./DigitalLibrary.jsx";
 import { sampleTeacherResources } from "./digitalLibraryData.js";
 import { liveKitClientConfigured, useAuth } from "./auth.jsx";
@@ -2252,7 +2253,7 @@ export default function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${activePage === "Online Compiler" && activeRole !== "Admin" ? " app-shell-compiler" : ""}`}>
       {mobileNavOpen && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
       <aside className={`sidebar${mobileNavOpen ? " sidebar-open" : ""}`}>
         <a className="brand" href="#" onClick={(event) => { event.preventDefault(); navigate(homePage); }}>
@@ -2321,6 +2322,7 @@ export default function App() {
               classes={classOptions}
               subjects={classSubjects}
               auth={auth}
+              onExit={() => navigate(homePage)}
             />
           ) : activeRole !== "Admin" && activePage === "Video Lectures" ? (
             <VideoLectures

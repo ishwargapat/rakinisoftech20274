@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bookmark,
   ChevronRight,
@@ -70,7 +70,6 @@ export function OnlineCompiler({ role, student, teacher, classes = [], subjects 
   const [theme, setTheme] = useState("dark");
   const [notice, setNotice] = useState("");
   const [fullScreen, setFullScreen] = useState(false);
-  const workerRef = useRef(null);
 
   const ownedProjects = projects.filter((project) => project.ownerId === ownerKey);
   const activeFile = files.find((file) => file.id === activeFileId) || files[0];
@@ -88,8 +87,6 @@ export function OnlineCompiler({ role, student, teacher, classes = [], subjects 
   useEffect(() => {
     localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
   }, [projects]);
-
-  useEffect(() => () => workerRef.current?.terminate(), []);
 
   function createProject() {
     const id = `project-${Date.now()}`;
@@ -133,40 +130,12 @@ export function OnlineCompiler({ role, student, teacher, classes = [], subjects 
   }
 
   function runCode() {
-    setOutput("");
-    const content = activeFile?.content || "";
     if (language === "html") {
-      setOutput(content);
-      return;
+      setOutput(activeFile?.content || "");
+      setNotice("");
+    } else {
+      setNotice("No program was run. Configure a secure execution service to run non-HTML code.");
     }
-    if (language === "javascript" || language === "typescript") {
-      if (workerRef.current) workerRef.current.terminate();
-      const source = language === "typescript"
-        ? content.replace(/:\s*([A-Za-z][A-Za-z0-9[\]|? ]*)/g, "")
-        : content;
-      const worker = new Worker(URL.createObjectURL(new Blob([`
-        const send=(type,text)=>postMessage({type,text:String(text)});
-        console.log=(...args)=>send("log",args.join(" "));
-        console.error=(...args)=>send("error",args.join(" "));
-        console.warn=(...args)=>send("warn",args.join(" "));
-        onmessage=(event)=>{
-          try { (new Function(event.data.code))(); send("done","Execution completed."); }
-          catch(error){ send("error",error.name+": "+error.message); }
-        };
-      `], { type: "text/javascript" })));
-      workerRef.current = worker;
-      const timer = setTimeout(() => {
-        worker.terminate();
-        setOutput((value) => `${value}\nExecution stopped: 5-second limit reached.`);
-      }, 5000);
-      worker.onmessage = (event) => {
-        if (event.data.type === "done") clearTimeout(timer);
-        setOutput((value) => `${value}${value ? "\n" : ""}${event.data.text}`);
-      };
-      worker.postMessage({ code: source });
-      return;
-    }
-    setOutput(`${LANGUAGES.find((item) => item[0] === language)?.[1]} execution requires a server-side Judge0-compatible engine. Configure code execution before production use.`);
   }
 
   function exportProject() {
@@ -195,7 +164,7 @@ export function OnlineCompiler({ role, student, teacher, classes = [], subjects 
           </div>
           <div className="compiler-editor-grid">
             <aside className="compiler-files"><div><strong>Files</strong><button aria-label="Add file" onClick={addFile}><Plus size={13} /></button></div>{files.map((file) => <button key={file.id} className={file.id === activeFileId ? "active" : ""} onClick={() => setActiveFileId(file.id)}><FileCode2 size={13} /><span>{file.name}</span></button>)}</aside>
-            <textarea className={`compiler-editor compiler-editor-${theme}`} value={activeFile?.content || ""} onChange={(event) => setFiles((current) => current.map((file) => file.id === activeFileId ? { ...file, content: event.target.value } : file))} spellCheck="false" aria-label="Code editor" />
+            <textarea className={`compiler-editor compiler-editor-${theme}`} value={activeFile?.content || ""} onChange={(event) => setFiles((current) => current.map((file) => file.id === activeFileId ? { ...file, content: event.target.value } : file))} spellCheck="false" autoCapitalize="off" autoComplete="off" autoCorrect="off" inputMode="text" aria-label="Code editor" />
           </div>
           <div className="compiler-console">
             <label>Custom input<textarea value={stdin} onChange={(event) => setStdin(event.target.value)} rows={3} /></label>

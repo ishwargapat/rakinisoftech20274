@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Rakini Smart Education
 
 A responsive React and Vite front-end prototype for the Rakini Smart Education
@@ -33,10 +32,17 @@ The Staff section provides a teacher directory, editable multi-class
 assignments, class-wise rosters, and teacher views limited to their assigned
 classes. Student-to-teacher mapping is derived from each student's class.
 The Teacher and Student panels include an Online Compiler and Video Lectures
-workspace. Projects use browser-local autosave and revision snapshots; production
-cross-device project storage requires authenticated server storage. JavaScript
-and HTML previews run in browser-isolated workers or sandboxed frames, while
-other languages require a secured Judge0-compatible execution service. Video
+workspace. Signed-in compiler projects are stored per account in Supabase,
+autosaved to cloud storage, and saved as immutable, recoverable versions.
+Project edits are cached in browser IndexedDB for offline recovery, and
+revision conflicts are preserved rather than overwriting another device's work.
+Without Supabase authentication and the compiler-project migration, projects
+remain local to the browser. Programs are not executed in the browser; secure
+execution requires a separately configured sandboxed runner. In a connected
+LiveKit lecture, teachers can activate an embedded coding workspace; project
+source and output updates are sent over the authenticated room data channel,
+and students get their own account-backed editor alongside the teacher's live
+code view. Video
 lectures use class/subject metadata and local approval; YouTube recommendations
 require `VITE_YOUTUBE_API_KEY` and return at most three ranked results.
 The Teacher App also includes a virtual-classroom flow with scheduled or
@@ -44,6 +50,15 @@ instant demo meetings, an automatically opened interactive whiteboard,
 autosaved multi-page notes, and student note sharing with PDF export.
 The Student App includes subject-wise digital notebooks that can be used
 alongside the read-only teacher board during a live class.
+Whiteboards use a fixed 1600×900 coordinate space mapped to the displayed
+canvas, Pointer Events, coalesced stylus samples, and pen pressure where the
+device reports it. Standard Bluetooth HID keyboards, mice, and styluses work
+through the browser's normal input events after pairing in the device OS; the
+web app does not pair vendor-specific Bluetooth devices directly. Notebook
+pages are stored offline in IndexedDB (with migration from older browser
+storage), with drawing, selection/move, clear, undo/redo, export, and autosave.
+Notebook data is still device-local; cross-device cloud synchronization is not
+configured.
 It also includes a board-, class-, and subject-filtered digital book library,
 with chapter previews, reading progress, bookmarks, highlights, personal
 reading notes, and notebook links. Teachers can add and assign sample learning
@@ -62,13 +77,33 @@ npm run dev
 `npm run dev` starts the Vite frontend and API. Without provider configuration,
 the classroom and assignment demos remain available.
 
+## Online Compiler projects
+
+Apply `supabase/migrations/202612220004_compiler_projects.sql` to the same
+Supabase project used for authentication and set `SUPABASE_URL`,
+`SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_URL`, and
+`VITE_SUPABASE_ANON_KEY`. Compiler saves require a signed-in teacher or student.
+The API verifies the access token and associates every project and version with
+that account; clients cannot select another owner. A revision check prevents
+one device from overwriting newer edits from another. Version history is kept
+until the owner deletes the project.
+
+Project storage is limited by the Supabase database capacity. The API defaults
+to a 50 MiB project limit; configure `COMPILER_MAX_PROJECT_BYTES` and
+`COMPILER_MAX_REQUEST_SIZE` together to match the deployment's actual request
+and database capacity. Local recovery drafts use IndexedDB on the same device.
+Configure and deploy a separate isolated execution service before enabling
+program execution; the repository does not include execution-provider
+credentials or a sandbox runner. Never execute student code in the application
+server or an unsandboxed browser worker.
+
 ## Digital assignments
 
 The assignment workflow uses Supabase Auth and PostgreSQL; it does not require
 LiveKit. To enable it, set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and the
 server-only `SUPABASE_SERVICE_ROLE_KEY` in `.env`, and set the matching
-`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` browser variables. Apply all
-three SQL migrations in `supabase/migrations/` to the Supabase project.
+`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` browser variables. Apply the
+relevant SQL migrations in `supabase/migrations/` to the Supabase project.
 
 Assign teachers and students server-managed Supabase `app_metadata` containing
 their role and class IDs, for example
@@ -92,7 +127,7 @@ short-lived room token, and a Supabase `classroom_sessions` table. To enable it:
    `VITE_SUPABASE_ANON_KEY`, and `VITE_LIVEKIT_URL` to the corresponding public
    project and WSS values. The `VITE_` variables are public browser settings;
    never put the service role key or LiveKit API secret in a `VITE_` variable.
-2. Apply all three SQL migrations in `supabase/migrations/` to the Supabase project.
+2. Apply all four SQL migrations in `supabase/migrations/` to the Supabase project.
 3. Assign users server-managed Supabase `app_metadata`: teachers need
    `{"role":"teacher","class_ids":["grade10-a"]}` and students need
    `{"role":"student","class_ids":["grade10-a"]}` for the matching class.
@@ -120,8 +155,7 @@ For production, deploy LiveKit with its SFU/TURN configuration, HTTPS/WSS,
 firewall/media ports, monitoring, and capacity appropriate to the institution.
 This workspace has no provider credentials, so multi-network, multi-device,
 load, and recovery testing against a real LiveKit deployment has not been run.
-Recording and server-generated attendance reports are not enabled. The
-whiteboard, published lecture-note metadata, and personal notebooks still use
+Recording and server-generated attendance reports are not enabled. The whiteboard, published lecture-note metadata, and personal notebooks use
 browser storage and are not synchronized across devices by this integration.
 
 Create a production build with `npm run build`.
@@ -160,6 +194,3 @@ metadata use browser storage. Image upload is supported; email/push
 notifications, recording, and cross-device whiteboard/notebook sync are not
 implemented. PDF export is supported, but importing PDFs, infinite-canvas
 manipulation, and object-level selection/resizing are not included yet.
-=======
-# rakinisoftech20273
->>>>>>> 67ac697d02839870283132b5e702c9eecfbed596
