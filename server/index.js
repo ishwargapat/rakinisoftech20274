@@ -675,15 +675,23 @@ app.post("/api/classrooms/:id/token", async (req, res, next) => {
     if (meeting.status !== "live") return res.status(409).json({ error: "The teacher has not started this class." });
     const teacher = userRole(req.user) === "teacher" && meeting.host_user_id === req.user.id;
     let cameraEnabled = true;
+    let microphoneApproved = false;
     if (!teacher) {
-      const { data: cameraPermission, error: cameraPermissionError } = await database
-        .from("classroom_camera_permissions")
-        .select("camera_enabled")
-        .eq("meeting_id", meeting.id)
-        .eq("student_user_id", req.user.id)
-        .maybeSingle();
-      if (cameraPermissionError) throw cameraPermissionError;
-      cameraEnabled = cameraPermission?.camera_enabled !== false;
+      const [cameraResult, speakerResult] = await Promise.all([
+        database.from("classroom_camera_permissions")
+          .select("camera_enabled")
+          .eq("meeting_id", meeting.id)
+          .eq("student_user_id", req.user.id)
+          .maybeSingle(),
+        database.from("classroom_speaker_state")
+          .select("active_student_id")
+          .eq("meeting_id", meeting.id)
+          .maybeSingle(),
+      ]);
+      if (cameraResult.error) throw cameraResult.error;
+      if (speakerResult.error) throw speakerResult.error;
+      cameraEnabled = cameraResult.data?.camera_enabled !== false;
+      microphoneApproved = speakerResult.data?.active_student_id === req.user.id;
     }
     const displayName = req.user.user_metadata?.display_name || req.user.user_metadata?.full_name || req.user.email || "Class participant";
     const token = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, {
@@ -697,7 +705,12 @@ app.post("/api/classrooms/:id/token", async (req, res, next) => {
       room: meeting.livekit_room_name,
       canSubscribe: true,
       canPublish: true,
-      ...(!teacher ? { canPublishSources: cameraEnabled ? [TrackSource.CAMERA] : [] } : {}),
+      ...(!teacher ? {
+        canPublishSources: [
+          ...(cameraEnabled ? [TrackSource.CAMERA] : []),
+          ...(microphoneApproved ? [TrackSource.MICROPHONE] : []),
+        ],
+      } : {}),
       canPublishData: true,
     });
     return res.json({ token: await token.toJwt(), serverUrl: process.env.LIVEKIT_PUBLIC_URL, teacher });

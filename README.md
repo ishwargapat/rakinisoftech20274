@@ -145,10 +145,11 @@ and a pre-join camera/microphone preview plus speaker test. Students join with
 camera access and control their own camera; microphone publishing is disabled
 until the student raises a hand and the teacher approves them. The server keeps
 an ordered, database-backed hand queue and allows only one approved student
-microphone at a time. Teachers can mute all students, stop the active speaker,
-dismiss raised hands, and individually allow or disable each student's camera.
-Students control when to turn on an allowed camera. Teachers can also share a
-screen and use class chat.
+microphone at a time; a reconnecting approved speaker regains permission only
+while they remain the active speaker. Teachers can mute all students, stop the
+active speaker, dismiss raised hands, and individually allow or disable each
+student's camera. Students control when to turn on an allowed camera. Teachers
+can also share a screen and use class chat.
 Teachers see the full participant list, while students see only the teacher's
 video/name and the current student count. Rooms allow up to 100 students plus
 the teacher. Meeting links are listed for enrolled users in the app.
